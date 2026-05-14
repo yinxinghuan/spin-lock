@@ -480,16 +480,25 @@
   const MIN_COGS        = 3;
   const MAX_COGS        = 6;
   const TARGET_ANGLE    = -Math.PI / 2;       // 12 o'clock in canvas coords
-  const BASE_DRIFT      = 0.05;               // rad/sec on idle cogs at chain 0
-  const DRIFT_PER_CHAIN = 0.012;              // additional rad/sec per chain
-  const DRIFT_CAP       = 0.35;               // hard cap so cogs never blur
+  const DRIFT_CAP       = 0.32;               // hard cap so cogs never blur
   const BURST_FREEZE_MS = 280;                // snap-and-flash frame
   const BURST_GAP_MS    = 480;                // pause after flash before scramble
   const HUD_RESERVE_PX  = 220;                // approx HUD height; rings sit below
+  const SETTLE_MS       = 700;                // drift stays paused for a beat after release
+  const MAGNET_SPEED    = 0.9;                // rad/s pull toward target when in zone
+  const CENTRE_DEAD_PX  = 36;                 // ignore pointermoves this close to centre
 
-  // angular alignment tolerance shrinks as more cogs appear
+  // Drift ramps in gently: no drift while you're learning, then climbs after
+  // a few successful locks. Otherwise low-chain play feels like a fight.
+  function driftRateFor(chain) {
+    if (chain <= 1) return 0;
+    return Math.min(DRIFT_CAP, 0.025 + (chain - 1) * 0.011);
+  }
+
+  // angular alignment tolerance shrinks as more cogs appear — but less than
+  // before, so even the 6-cog endgame feels generous.
   function tolerance(count) {
-    return ((19 - count * 1.6) * Math.PI) / 180;
+    return ((22 - count * 1.4) * Math.PI) / 180;
   }
 
   // Geometry: rings live between innerR and outerR, evenly split.
@@ -528,6 +537,12 @@
     snappedFrom: null,     // angles at moment of burst (for snap-tween)
     activeIdx: -1,
     dragLastAngle: 0,
+    // Where on the cog the player grabbed it, in the cog's own rotating frame.
+    // Render-time grab dot = cog.angle + grabOffset, which is the same world
+    // angle as the touch as long as the cog is rotated by the touch's delta.
+    grabOffset: 0,
+    grabHasDot: false,
+    settleUntil: 0,        // performance.now() until which idle drift is suppressed
     interacted: false,
   };
   bestEl.textContent = state.best;
@@ -582,17 +597,23 @@
   }
 
   // ----- Input --------------------------------------------------------------
+  // Returns the cog whose centre-line is closest to the touch radius. Forgiving:
+  // a touch in the gap between two rings (or just outside the outermost ring)
+  // still picks the nearest one, instead of doing nothing.
   function pointToCog(x, y) {
     const g = geometry(state.cogs.length);
     const dx = x - g.cx, dy = y - g.cy;
     const r = Math.sqrt(dx * dx + dy * dy);
-    if (r > g.outerR + 12 * baseScale) return -1;
-    if (r < g.innerR - 12 * baseScale) return -1;
+    const slack = Math.max(18 * baseScale, g.ringW * 0.5);
+    if (r > g.outerR + slack) return -1;
+    if (r < g.innerR - slack) return -1;
+    let bestI = -1, bestD = Infinity;
     for (let i = 0; i < state.cogs.length; i++) {
-      const { outer, inner } = cogBounds(i, g);
-      if (r >= inner && r <= outer) return i;
+      const { mid } = cogBounds(i, g);
+      const d = Math.abs(r - mid);
+      if (d < bestD) { bestD = d; bestI = i; }
     }
-    return -1;
+    return bestI;
   }
 
   function pointerAngle(x, y) {
@@ -609,29 +630,45 @@
     if (state.burst) return;
     const idx = pointToCog(e.clientX, e.clientY);
     if (idx < 0) return;
+    const ang = pointerAngle(e.clientX, e.clientY);
     state.activeIdx = idx;
-    state.dragLastAngle = pointerAngle(e.clientX, e.clientY);
+    state.dragLastAngle = ang;
+    state.grabOffset = normalize(ang - state.cogs[idx].angle);
+    state.grabHasDot = true;
     try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
   });
 
   canvas.addEventListener('pointermove', (e) => {
     if (state.activeIdx < 0 || state.burst) return;
+    // Guard against atan2 jitter when the pointer sweeps very near the centre —
+    // the angle flips wildly there and rotates the cog by random amounts.
+    const g = geometry(state.cogs.length);
+    const dx = e.clientX - g.cx, dy = e.clientY - g.cy;
+    if (Math.sqrt(dx * dx + dy * dy) < CENTRE_DEAD_PX * baseScale) return;
     const ang = pointerAngle(e.clientX, e.clientY);
     const d = angularDist(ang, state.dragLastAngle);
     const c = state.cogs[state.activeIdx];
     const before = c.angle;
     c.angle = normalize(c.angle + d);
     state.dragLastAngle = ang;
-    // Tick sound on entering / leaving the zone
+    // Tick (+ haptic) on entering / leaving the zone
     const tol = tolerance(state.cogs.length);
     const wasIn = Math.abs(angularDist(before, TARGET_ANGLE)) <= tol;
     const nowIn = Math.abs(angularDist(c.angle, TARGET_ANGLE)) <= tol;
-    if (nowIn && !wasIn) audio.tick(c.i, true);
-    else if (!nowIn && wasIn) audio.tick(c.i, false);
+    if (nowIn && !wasIn) {
+      audio.tick(c.i, true);
+      if (navigator.vibrate) navigator.vibrate(10);
+    } else if (!nowIn && wasIn) {
+      audio.tick(c.i, false);
+    }
   });
 
   function endDrag() {
+    if (state.activeIdx < 0) return;
     state.activeIdx = -1;
+    state.grabHasDot = false;
+    // Give the player a beat to enjoy the resting state before drift wakes up.
+    state.settleUntil = performance.now() + SETTLE_MS;
   }
   canvas.addEventListener('pointerup', endDrag);
   canvas.addEventListener('pointercancel', endDrag);
@@ -922,16 +959,35 @@
       return;
     }
 
-    // Idle drift
-    const driftRate = Math.min(DRIFT_CAP, BASE_DRIFT + state.chain * DRIFT_PER_CHAIN);
+    // Movement: drift + magnet. Drift is the difficulty pressure; magnet is the
+    // forgiveness once you're in the zone. Three gates suppress drift entirely:
+    //   1) the cog the player is actively holding
+    //   2) any cog while *another* cog is held (so tuning one ring doesn't lose
+    //      the rings you already tuned — the previous biggest handfeel issue)
+    //   3) the brief settle window after release
+    const tol = tolerance(state.cogs.length);
+    const now = performance.now();
+    const dragging = state.activeIdx >= 0;
+    const driftSuppressed = dragging || now < state.settleUntil;
+    const driftRate = driftRateFor(state.chain);
+
     for (let i = 0; i < state.cogs.length; i++) {
       if (i === state.activeIdx) continue;
       const c = state.cogs[i];
-      c.angle = normalize(c.angle + c.driftDir * c.drift * driftRate * dt);
+      const dist = angularDist(c.angle, TARGET_ANGLE);
+      const inZone = Math.abs(dist) <= tol;
+      if (inZone) {
+        // Magnet: ease toward exact target. Stronger than drift, so once a
+        // ring clicks into the zone it stays put instead of wobbling out.
+        const sign = -Math.sign(dist) || 0;
+        const step = Math.min(Math.abs(dist), MAGNET_SPEED * dt);
+        c.angle = normalize(c.angle + sign * step);
+      } else if (!driftSuppressed) {
+        c.angle = normalize(c.angle + c.driftDir * c.drift * driftRate * dt);
+      }
     }
 
-    // Alignment + glow
-    const tol = tolerance(state.cogs.length);
+    // Alignment + glow (after movement so this frame's read is current)
     let allIn = true;
     for (const c of state.cogs) {
       const d = Math.abs(angularDist(c.angle, TARGET_ANGLE));
@@ -1076,6 +1132,33 @@
     ctx.fill();
     ctx.stroke();
     ctx.restore();
+
+    // Grab dot — a small bright handle that sits under the player's finger on
+    // the active ring. It makes "I'm rotating this ring by holding it here"
+    // legible at a glance; before this, the rotation correlated with finger
+    // delta but there was no visual anchor for the grab point.
+    if (state.grabHasDot && state.activeIdx >= 0 && !state.burst) {
+      const c = state.cogs[state.activeIdx];
+      const { mid } = cogBounds(state.activeIdx, g);
+      const grabAng = c.angle + state.grabOffset;
+      const gx = g.cx + Math.cos(grabAng) * mid;
+      const gy = g.cy + Math.sin(grabAng) * mid;
+      const hue = themedHueForCog(state.activeIdx, n);
+      ctx.save();
+      ctx.fillStyle = 'rgba(255,255,255,0.95)';
+      ctx.shadowColor = `hsla(${hue}, 95%, 70%, 0.95)`;
+      ctx.shadowBlur = 22 * baseScale;
+      ctx.beginPath();
+      ctx.arc(gx, gy, 7 * baseScale, 0, Math.PI * 2);
+      ctx.fill();
+      // outer halo
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = `hsla(${hue}, 95%, 70%, 0.35)`;
+      ctx.beginPath();
+      ctx.arc(gx, gy, 14 * baseScale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
   }
 
   function drawBurstAura() {
