@@ -477,28 +477,45 @@
   window.addEventListener('resize', resize);
 
   // ----- Tuning -------------------------------------------------------------
+  // v3 mechanic: rings rotate continuously at their own velocities. Player
+  // drags to grab + rotate a single ring; the rest of the rings slow to a
+  // crawl while held so tuning is possible without freezing time. BURST is
+  // *emergent* — it fires the instant all markers happen to be in zone, which
+  // is almost never random and almost always the result of a deliberate setup.
+  // A draining chain meter forces the player to keep busting locks or reset.
   const MIN_COGS        = 3;
   const MAX_COGS        = 6;
   const TARGET_ANGLE    = -Math.PI / 2;       // 12 o'clock in canvas coords
-  const DRIFT_CAP       = 0.32;               // hard cap so cogs never blur
-  const BURST_FREEZE_MS = 280;                // snap-and-flash frame
-  const BURST_GAP_MS    = 480;                // pause after flash before scramble
-  const HUD_RESERVE_PX  = 220;                // approx HUD height; rings sit below
-  const SETTLE_MS       = 700;                // drift stays paused for a beat after release
-  const MAGNET_SPEED    = 0.9;                // rad/s pull toward target when in zone
-  const CENTRE_DEAD_PX  = 36;                 // ignore pointermoves this close to centre
+  const BURST_FREEZE_MS = 280;
+  const BURST_GAP_MS    = 360;
+  const HUD_RESERVE_PX  = 220;
+  const CENTRE_DEAD_PX  = 36;
+  const MAGNET_SPEED    = 0.45;               // softer than v2 so rotation can still carry rings through
 
-  // Drift ramps in gently: no drift while you're learning, then climbs after
-  // a few successful locks. Otherwise low-chain play feels like a fight.
-  function driftRateFor(chain) {
-    if (chain <= 1) return 0;
-    return Math.min(DRIFT_CAP, 0.025 + (chain - 1) * 0.011);
-  }
+  // Ring rotation: each cog gets a base angular velocity at spawn. The whole
+  // field is multiplied by speedMul(chain) so the game gets faster as you
+  // chain bursts. While a ring is held, every *other* ring is multiplied by
+  // HOLD_SLOWDOWN — slowed but never frozen, so the world stays alive.
+  const VEL_MIN          = 0.32;              // rad/s
+  const VEL_MAX          = 0.72;
+  const SPEED_PER_CHAIN  = 0.06;
+  const SPEED_CAP        = 2.4;
+  const HOLD_SLOWDOWN    = 0.20;              // other rings move at 20% speed while one is held
 
-  // angular alignment tolerance shrinks as more cogs appear — but less than
-  // before, so even the 6-cog endgame feels generous.
+  // Chain meter: drains while idle (after first burst). Each burst tops it up.
+  // If it empties, the lock resets — chain → 0, cogs → MIN_COGS. No game-over
+  // screen, you just start the climb again.
+  const METER_DRAIN_S    = 8.0;               // seconds to drain a full meter
+  const METER_REFILL     = 0.92;              // amount to set on each burst
+  const METER_LOW        = 0.30;              // below this, pulse warning
+
+  // angular alignment tolerance shrinks as more cogs appear
   function tolerance(count) {
     return ((22 - count * 1.4) * Math.PI) / 180;
+  }
+
+  function speedMul(chain) {
+    return Math.min(SPEED_CAP, 1 + chain * SPEED_PER_CHAIN);
   }
 
   // Geometry: rings live between innerR and outerR, evenly split.
@@ -537,24 +554,26 @@
     snappedFrom: null,     // angles at moment of burst (for snap-tween)
     activeIdx: -1,
     dragLastAngle: 0,
-    // Where on the cog the player grabbed it, in the cog's own rotating frame.
-    // Render-time grab dot = cog.angle + grabOffset, which is the same world
-    // angle as the touch as long as the cog is rotated by the touch's delta.
     grabOffset: 0,
     grabHasDot: false,
-    settleUntil: 0,        // performance.now() until which idle drift is suppressed
     interacted: false,
+    // Chain meter: 0..1, hidden until the first burst lights it up.
+    meter: 0,
+    meterActive: false,
+    // Cosmetic warning pulse when the meter is low
+    warnPulse: 0,
   };
   bestEl.textContent = state.best;
 
   function makeCog(i) {
+    const dir = Math.random() < 0.5 ? -1 : 1;
+    const speed = VEL_MIN + Math.random() * (VEL_MAX - VEL_MIN);
     return {
       i,
       angle: Math.random() * Math.PI * 2 - Math.PI,
-      driftDir: Math.random() < 0.5 ? -1 : 1,
+      vel: dir * speed,                   // rad/s base velocity
       inZone: false,
-      glow: 0,            // 0..1 smoothed indicator
-      drift: 0.7 + Math.random() * 0.6,  // per-cog variation multiplier
+      glow: 0,                            // 0..1 smoothed indicator
     };
   }
 
@@ -667,8 +686,6 @@
     if (state.activeIdx < 0) return;
     state.activeIdx = -1;
     state.grabHasDot = false;
-    // Give the player a beat to enjoy the resting state before drift wakes up.
-    state.settleUntil = performance.now() + SETTLE_MS;
   }
   canvas.addEventListener('pointerup', endDrag);
   canvas.addEventListener('pointercancel', endDrag);
@@ -901,7 +918,28 @@
       }
     }
 
-    return { unlock, tick, burst, onThemeChange };
+    function fail() {
+      if (!unlocked) return;
+      const t = ac.currentTime;
+      // Descending detuned chord — the lock fell apart
+      [1, 0.793, 0.595].forEach((mult, i) => {
+        const o = ac.createOscillator(); o.type = 'sawtooth';
+        o.frequency.setValueAtTime(theme.root * mult * 0.5, t);
+        o.frequency.exponentialRampToValueAtTime(theme.root * mult * 0.25, t + 0.6);
+        const g = ac.createGain();
+        const peak = 0.10 - i * 0.02;
+        g.gain.setValueAtTime(0, t);
+        g.gain.linearRampToValueAtTime(peak, t + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.7);
+        const lp = ac.createBiquadFilter(); lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(2000, t);
+        lp.frequency.exponentialRampToValueAtTime(400, t + 0.6);
+        o.connect(lp); lp.connect(g); g.connect(fxGain);
+        o.start(t); o.stop(t + 0.75);
+      });
+    }
+
+    return { unlock, tick, burst, fail, onThemeChange };
   })();
 
   // ----- Game logic ---------------------------------------------------------
@@ -925,13 +963,36 @@
     const intensity = 1 + Math.min(1.4, state.cogs.length * 0.18);
     audio.burst(intensity);
 
+    // Meter top-up & activate
+    state.meter = METER_REFILL;
+    state.meterActive = true;
+
     state.burst = { phase: 'snap', t: 0 };
     state.activeIdx = -1;
+    state.grabHasDot = false;
   }
 
   function scrambleAndGrow() {
     const next = Math.min(MAX_COGS, state.cogs.length + 1);
     buildCogs(next);
+  }
+
+  // Lock failure: meter emptied. Soft reset — chain to 0, cogs back to the
+  // starter set. No game-over screen.
+  function meterReset() {
+    state.meter = 0;
+    state.meterActive = false;
+    state.chain = 0;
+    counterEl.textContent = '0';
+    buildCogs(MIN_COGS);
+    // brief red flash so the player knows the run broke
+    flashEl.style.background = '#ff3060';
+    flashEl.classList.add('on');
+    setTimeout(() => {
+      flashEl.classList.remove('on');
+      setTimeout(() => { flashEl.style.background = ''; }, 350);
+    }, 80);
+    audio.fail();
   }
 
   // ----- Update -------------------------------------------------------------
@@ -959,17 +1020,16 @@
       return;
     }
 
-    // Movement: drift + magnet. Drift is the difficulty pressure; magnet is the
-    // forgiveness once you're in the zone. Three gates suppress drift entirely:
-    //   1) the cog the player is actively holding
-    //   2) any cog while *another* cog is held (so tuning one ring doesn't lose
-    //      the rings you already tuned — the previous biggest handfeel issue)
-    //   3) the brief settle window after release
-    const tol = tolerance(state.cogs.length);
-    const now = performance.now();
+    // Movement: every ring has its own velocity. The world keeps spinning at
+    // all times — that's where the tension comes from. While the player is
+    // holding a ring, the other rings slow to HOLD_SLOWDOWN so tuning is
+    // possible, but they never stop. Once a ring enters the alignment zone,
+    // a soft magnet pulls toward dead-centre so brushing into the zone feels
+    // like "click" instead of "blink".
+    const tol     = tolerance(state.cogs.length);
     const dragging = state.activeIdx >= 0;
-    const driftSuppressed = dragging || now < state.settleUntil;
-    const driftRate = driftRateFor(state.chain);
+    const slowMul = dragging ? HOLD_SLOWDOWN : 1;
+    const mul     = speedMul(state.chain) * slowMul;
 
     for (let i = 0; i < state.cogs.length; i++) {
       if (i === state.activeIdx) continue;
@@ -977,14 +1037,30 @@
       const dist = angularDist(c.angle, TARGET_ANGLE);
       const inZone = Math.abs(dist) <= tol;
       if (inZone) {
-        // Magnet: ease toward exact target. Stronger than drift, so once a
-        // ring clicks into the zone it stays put instead of wobbling out.
+        // Velocity carries it through; magnet pulls toward centre. Together
+        // they damp the ring inside the zone — it slows visibly.
+        c.angle = normalize(c.angle + c.vel * mul * dt);
         const sign = -Math.sign(dist) || 0;
-        const step = Math.min(Math.abs(dist), MAGNET_SPEED * dt);
-        c.angle = normalize(c.angle + sign * step);
-      } else if (!driftSuppressed) {
-        c.angle = normalize(c.angle + c.driftDir * c.drift * driftRate * dt);
+        const pull = Math.min(Math.abs(dist), MAGNET_SPEED * dt);
+        c.angle = normalize(c.angle + sign * pull);
+      } else {
+        c.angle = normalize(c.angle + c.vel * mul * dt);
       }
+    }
+
+    // Chain meter drain. Only after the first burst; otherwise there's no
+    // pressure for new players still learning the verb.
+    if (state.meterActive) {
+      state.meter -= dt / METER_DRAIN_S;
+      if (state.meter <= 0) {
+        meterReset();
+        return;
+      }
+      // warning pulse below METER_LOW
+      const wantPulse = state.meter < METER_LOW ? 1 : 0;
+      state.warnPulse += (wantPulse - state.warnPulse) * Math.min(1, dt * 5);
+    } else {
+      state.warnPulse += (0 - state.warnPulse) * Math.min(1, dt * 5);
     }
 
     // Alignment + glow (after movement so this frame's read is current)
@@ -1161,6 +1237,40 @@
     }
   }
 
+  // Chain meter halo — a progress arc around the rings, only visible after
+  // the first burst lights it up. Drains visibly; pulses red when low.
+  function drawMeter() {
+    if (!state.meterActive && state.meter <= 0) return;
+    const g = geometry(state.cogs.length);
+    const r = g.outerR + 16 * baseScale;
+    const startAng = TARGET_ANGLE;
+    const sweep = Math.PI * 2 * Math.max(0, state.meter);
+
+    // Faint full-ring track
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.lineWidth = 4 * baseScale;
+    ctx.beginPath();
+    ctx.arc(g.cx, g.cy, r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+
+    // Active arc
+    const warn = state.warnPulse;
+    const baseHue = warn > 0.5 ? 0 : theme.hueBase;        // 0 = red
+    const pulseGain = warn * (0.5 + 0.5 * Math.sin(performance.now() / 110));
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineWidth = (5 + pulseGain * 2.5) * baseScale;
+    ctx.strokeStyle = `hsl(${baseHue}, 90%, ${60 + pulseGain * 12}%)`;
+    ctx.shadowColor  = ctx.strokeStyle;
+    ctx.shadowBlur   = (18 + pulseGain * 18) * baseScale;
+    ctx.beginPath();
+    ctx.arc(g.cx, g.cy, r, startAng, startAng + sweep);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   function drawBurstAura() {
     if (!state.burst) return;
     const g = geometry(state.cogs.length);
@@ -1189,6 +1299,7 @@
     update(dt);
     fillBackground();
     drawTargetRail();
+    drawMeter();
     drawCogs();
     drawBurstAura();
     requestAnimationFrame(tick);
